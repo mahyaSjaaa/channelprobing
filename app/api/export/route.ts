@@ -10,7 +10,16 @@ type Sample = {
   rssi_dbm: number;
   peer_message: string | null;
   received_at: string;
+  snr_db: number | null;
+  crc_status: string | null;
+  latitude: number | null;
+  longitude: number | null;
+  speed_kmh: number | null;
+  gps_time: string | null;
 };
+
+// Kolom tambahan per node. Urutan kolom lama (sequence, alice, bob, received_at) tidak berubah.
+const EXTRA = ['snr_db', 'crc_status', 'latitude', 'longitude', 'speed_kmh', 'gps_time'] as const;
 
 function cell(value: unknown) {
   const text = value === null || value === undefined ? '' : String(value);
@@ -46,7 +55,7 @@ async function getSamples(experimentId: string, nodeFilter: 'alice-bob' | 'eve')
   for (let from = 0; ; from += size) {
     let query = supabase
       .from('rssi_samples')
-      .select('node,sequence,rssi_dbm,peer_message,received_at')
+      .select(`node,sequence,rssi_dbm,peer_message,received_at,${EXTRA.join(',')}`)
       .eq('experiment_id', experimentId)
       .order('id', { ascending: true })
       .range(from, from + size - 1);
@@ -58,7 +67,7 @@ async function getSamples(experimentId: string, nodeFilter: 'alice-bob' | 'eve')
     const { data, error } = await query;
     if (error) throw new Error(error.message);
 
-    const rows = (data ?? []) as Sample[];
+    const rows = (data ?? []) as unknown as Sample[];
     all.push(...rows);
     if (rows.length < size) break;
   }
@@ -105,92 +114,41 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ error: message }, { status: 500 });
   }
 
-  let lines: string[];
+  // Satu baris per sequence. alice/bob = node penerima pada file Alice & Bob,
+  // dan = node pengirim yang didengar pada file Eve.
+  const grouped = new Map<number, { alice?: Sample; bob?: Sample; timestamps: number[] }>();
 
-  if (type === 'alice-bob') {
-    // One row per sequence. RSSI is assigned based on the receiving node.
-    const grouped = new Map<number, {
-      sequence: number;
-      alice: number | null;
-      bob: number | null;
-      timestamps: string[];
-    }>();
-
-    for (const sample of samples) {
-      const row = grouped.get(sample.sequence) ?? {
-        sequence: sample.sequence,
-        alice: null,
-        bob: null,
-        timestamps: [],
-      };
-
-      if (sample.node === 'alice') row.alice = sample.rssi_dbm;
-      if (sample.node === 'bob') row.bob = sample.rssi_dbm;
-      if (sample.received_at) row.timestamps.push(sample.received_at);
-      grouped.set(sample.sequence, row);
-    }
-
-    lines = [
-      ['sequence', 'alice', 'bob', 'received_at'].map(cell).join(','),
-      ...[...grouped.values()]
-        .sort((a, b) => a.sequence - b.sequence)
-        .map((row) => {
-          // For a combined Alice/Bob row, use the earliest receive time available.
-          const earliest = row.timestamps
-            .map((timestamp) => new Date(timestamp).getTime())
-            .filter((timestamp) => Number.isFinite(timestamp))
-            .sort((a, b) => a - b)[0];
-
-          const receivedAt = earliest === undefined
-            ? ''
-            : formatWib(new Date(earliest).toISOString());
-
-          return [row.sequence, row.alice, row.bob, receivedAt].map(cell).join(',');
-        }),
-    ];
-  } else {
-    // Eve uses the same wide CSV layout as Alice & Bob.
-    // Here, alice/bob represent the RSSI Eve observed from each transmitter.
-    const grouped = new Map<number, {
-      sequence: number;
-      alice: number | null;
-      bob: number | null;
-      timestamps: string[];
-    }>();
-
-    for (const sample of samples) {
-      const row = grouped.get(sample.sequence) ?? {
-        sequence: sample.sequence,
-        alice: null,
-        bob: null,
-        timestamps: [],
-      };
-
-      const transmitter = (sample.peer_message ?? '').toUpperCase();
-      if (transmitter === 'ALICE') row.alice = sample.rssi_dbm;
-      if (transmitter === 'BOB') row.bob = sample.rssi_dbm;
-      if (sample.received_at) row.timestamps.push(sample.received_at);
-      grouped.set(sample.sequence, row);
-    }
-
-    lines = [
-      ['sequence', 'alice', 'bob', 'received_at'].map(cell).join(','),
-      ...[...grouped.values()]
-        .sort((a, b) => a.sequence - b.sequence)
-        .map((row) => {
-          const earliest = row.timestamps
-            .map((timestamp) => new Date(timestamp).getTime())
-            .filter((timestamp) => Number.isFinite(timestamp))
-            .sort((a, b) => a - b)[0];
-
-          const receivedAt = earliest === undefined
-            ? ''
-            : formatWib(new Date(earliest).toISOString());
-
-          return [row.sequence, row.alice, row.bob, receivedAt].map(cell).join(',');
-        }),
-    ];
+  for (const sample of samples) {
+    const row = grouped.get(sample.sequence) ?? { timestamps: [] };
+    const key = type === 'eve' ? (sample.peer_message ?? '').toLowerCase() : sample.node;
+    if (key === 'alice' || key === 'bob') row[key] = sample;
+    const time = new Date(sample.received_at).getTime();
+    if (Number.isFinite(time)) row.timestamps.push(time);
+    grouped.set(sample.sequence, row);
   }
+
+  const sides = ['alice', 'bob'] as const;
+  const header = [
+    'sequence', 'alice', 'bob', 'received_at',
+    ...sides.flatMap((side) => EXTRA.map((field) => `${side}_${field}`)),
+  ];
+
+  const lines = [
+    header.map(cell).join(','),
+    ...[...grouped.entries()]
+      .sort(([a], [b]) => a - b)
+      .map(([sequence, row]) => {
+        // Pakai waktu terima paling awal pada sequence tersebut.
+        const receivedAt = row.timestamps.length
+          ? formatWib(new Date(Math.min(...row.timestamps)).toISOString())
+          : '';
+
+        return [
+          sequence, row.alice?.rssi_dbm, row.bob?.rssi_dbm, receivedAt,
+          ...sides.flatMap((side) => EXTRA.map((field) => row[side]?.[field])),
+        ].map(cell).join(',');
+      }),
+  ];
 
   const safeExperimentId = experimentId.replace(/[^a-zA-Z0-9._-]/g, '_');
   const filename = type === 'eve'
