@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { supabase } from '@/lib/supabase';
+import { formatWib, gpsEpoch } from '@/lib/time';
 
 export const dynamic = 'force-dynamic';
 export const revalidate = 0;
@@ -24,28 +25,6 @@ const EXTRA = ['snr_db', 'crc_status', 'latitude', 'longitude', 'speed_kmh', 'gp
 function cell(value: unknown) {
   const text = value === null || value === undefined ? '' : String(value);
   return `"${text.replace(/"/g, '""')}"`;
-}
-
-// Format timestamps consistently as local Indonesian Western Time (WIB).
-function formatWib(value: string | null | undefined) {
-  if (!value) return '';
-
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return value;
-
-  const parts = new Intl.DateTimeFormat('en-GB', {
-    timeZone: 'Asia/Jakarta',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hourCycle: 'h23',
-  }).formatToParts(date);
-
-  const part = (type: string) => parts.find((item) => item.type === type)?.value ?? '';
-  return `${part('year')}-${part('month')}-${part('day')} ${part('hour')}:${part('minute')}:${part('second')} WIB`;
 }
 
 async function getSamples(experimentId: string, nodeFilter: 'alice-bob' | 'eve') {
@@ -145,7 +124,11 @@ export async function GET(req: NextRequest) {
 
         return [
           sequence, row.alice?.rssi_dbm, row.bob?.rssi_dbm, receivedAt,
-          ...sides.flatMap((side) => EXTRA.map((field) => row[side]?.[field])),
+          ...sides.flatMap((side) => EXTRA.map((field) => {
+            const sample = row[side];
+            if (field !== 'gps_time' || !sample?.gps_time) return sample?.[field];
+            return formatWib(gpsEpoch(sample.gps_time, sample.received_at));
+          })),
         ].map(cell).join(',');
       }),
   ];
